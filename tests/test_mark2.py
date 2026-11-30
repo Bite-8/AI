@@ -25,7 +25,9 @@ from mark2.environment import evaluate_preflight, git_worktree_evidence, read_pr
 EXPECTED_COMMIT = run.command(
     ["git", "-C", str(run.REPOSITORY_ROOT), "rev-parse", "HEAD"]
 )["output"]
-TEST_DISTRIBUTION_INVENTORY = environment.distribution_inventory()
+TEST_DEPENDENCY_LOCK = dependency_lock.read_dependency_lock()
+TEST_DISTRIBUTION_INVENTORY = dependency_lock.expected_runtime_inventory(TEST_DEPENDENCY_LOCK)
+TEST_DEPENDENCY_LOCK_SHA256 = dependency_lock.dependency_lock_sha256(TEST_DEPENDENCY_LOCK)
 PREDICTIVE_EXPERIMENT_CONTRACT = (
     run.PACKAGE_DIR / "configs" / "predictive_error_extrapolation_v1.json"
 )
@@ -38,7 +40,18 @@ def make_measured_artifact(path, run_id):
     (path / "chat_template.txt").write_text("fixed template", encoding="utf-8")
     model_config = {"model_type": "qwen3_5"}
     run.write_json(path / "model_config.json", model_config)
-    source_hashes = run._snapshot(path)
+    source_dir = path / "source"
+    source_dir.mkdir()
+    source_hashes = {}
+    for source in run._snapshot_sources():
+        repository_path = source.relative_to(run.REPOSITORY_ROOT).as_posix()
+        content = subprocess.run(
+            ["git", "-C", str(run.REPOSITORY_ROOT), "show", f"{EXPECTED_COMMIT}:{repository_path}"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        (source_dir / source.name).write_bytes(content)
+        source_hashes[source.name] = hashlib.sha256(content).hexdigest()
     rows = []
     for index in range(config["dataset"]["sample_size"]):
         rows.append(
@@ -74,6 +87,7 @@ def make_measured_artifact(path, run_id):
         "git_status": "",
         "environment": {"distribution_inventory": deepcopy(TEST_DISTRIBUTION_INVENTORY)},
         "source_sha256": source_hashes,
+        "dependency_lock_sha256": TEST_DEPENDENCY_LOCK_SHA256,
         "dataset_selection": {
             "count": len(rows),
             "question_hashes": question_hashes,
@@ -389,6 +403,19 @@ class DependencyLockTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["package_count"], 82)
+
+    def test_validated_lock_derives_one_canonical_runtime_inventory(self):
+        validated = self.validate()
+        inventory = dependency_lock.expected_runtime_inventory(validated)
+        self.assertEqual(len(inventory), 82)
+        self.assertEqual(inventory, sorted(inventory, key=lambda item: item["name"]))
+        self.assertEqual(
+            inventory,
+            [
+                {"name": entry["name"], "version": entry["version"]}
+                for entry in sorted(validated["packages"], key=lambda item: item["name"])
+            ],
+        )
 
     def test_recorded_resolver_command_matches_generator_and_uses_valid_requirement_option(self):
         command = self.lock["generator"]["command"]
@@ -857,6 +884,56 @@ class ArtifactTests(unittest.TestCase):
                 self.assertNotIn("run2.distribution_inventory", failed)
                 self.assertIn("pair.same_distribution_inventory", failed)
 
+    def test_common_unapproved_inventory_cannot_qualify_two_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            artifacts = (root / "first", root / "second")
+            for artifact, run_id in zip(artifacts, ("first", "second")):
+                make_measured_artifact(artifact, run_id)
+                for filename in ("manifest.json", "preflight.json"):
+                    path = artifact / filename
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    inventory = (
+                        value["environment"]["distribution_inventory"]
+                        if filename == "manifest.json"
+                        else value["observed"]["distribution_inventory"]
+                    )
+                    inventory.append({"name": "unapproved-build-tool", "version": "1.0"})
+                    run.write_json(path, value)
+            result = run.qualify_baseline_runs(*artifacts)
+            failed = {check["name"] for check in result["checks"] if not check["passed"]}
+            self.assertNotIn("pair.same_distribution_inventory", failed)
+            self.assertIn("run1.dependency_lock_compliance", failed)
+            self.assertIn("run2.dependency_lock_compliance", failed)
+
+    def test_dependency_lock_hash_and_saved_source_tampering_are_rejected(self):
+        cases = ("manifest_hash", "preflight_hash", "saved_lock")
+        for case in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                artifacts = (root / "first", root / "second")
+                for artifact, run_id in zip(artifacts, ("first", "second")):
+                    make_measured_artifact(artifact, run_id)
+                target = artifacts[1]
+                if case == "manifest_hash":
+                    path = target / "manifest.json"
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    value["dependency_lock_sha256"] = "0" * 64
+                    run.write_json(path, value)
+                elif case == "preflight_hash":
+                    path = target / "preflight.json"
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    value["dependency_lock_sha256"] = "0" * 64
+                    run.write_json(path, value)
+                else:
+                    path = target / "source" / dependency_lock.DEFAULT_LOCK.name
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    value["packages"][0]["version"] = "0.0.0"
+                    run.write_json(path, value)
+                result = run.qualify_baseline_runs(*artifacts)
+                failed = {check["name"] for check in result["checks"] if not check["passed"]}
+                self.assertIn("run2.dependency_lock_compliance", failed)
+
     def test_distribution_inventory_order_is_canonical_but_invalid_schema_is_rejected(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -912,6 +989,32 @@ class ArtifactTests(unittest.TestCase):
             failed = {check["name"] for check in result["checks"] if not check["passed"]}
             self.assertIn("experiment.same_distribution_inventory", failed)
 
+    def test_common_unapproved_inventory_cannot_qualify_four_runs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            artifacts = [root / f"run-{index}" for index in range(4)]
+            for index, artifact in enumerate(artifacts):
+                make_measured_artifact(artifact, f"run-{index}")
+                attach_experiment_contract(
+                    artifact, read_experiment_contract(PREDICTIVE_EXPERIMENT_CONTRACT)
+                )
+                for filename in ("manifest.json", "preflight.json"):
+                    path = artifact / filename
+                    value = json.loads(path.read_text(encoding="utf-8"))
+                    inventory = (
+                        value["environment"]["distribution_inventory"]
+                        if filename == "manifest.json"
+                        else value["observed"]["distribution_inventory"]
+                    )
+                    inventory.append({"name": "unapproved-build-tool", "version": "1.0"})
+                    run.write_json(path, value)
+            result = run.qualify_experiment_artifacts(*artifacts)
+            failed = {check["name"] for check in result["checks"] if not check["passed"]}
+            self.assertNotIn("experiment.same_distribution_inventory", failed)
+            self.assertTrue(
+                any(name.endswith("dependency_lock_compliance") for name in failed)
+            )
+
     def test_execute_run_artifacts_are_qualified(self):
         config = read_config(run.DEFAULT_CONFIG)
 
@@ -919,7 +1022,26 @@ class ArtifactTests(unittest.TestCase):
             output = "" if "status" in args else EXPECTED_COMMIT
             return {"status": "ok", "output": output}
 
-        with tempfile.TemporaryDirectory() as folder, patch.object(run, "command", side_effect=successful_git_command), patch.object(run, "git_worktree_evidence", return_value=""):
+        def current_source_hashes(_commit):
+            return (
+                {
+                    source.name: hashlib.sha256(source.read_bytes()).hexdigest()
+                    for source in run._snapshot_sources()
+                },
+                [],
+            )
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch.object(run, "command", side_effect=successful_git_command),
+            patch.object(run, "git_worktree_evidence", return_value=""),
+            patch.object(
+                run,
+                "collect",
+                return_value={"distribution_inventory": deepcopy(TEST_DISTRIBUTION_INVENTORY)},
+            ),
+            patch.object(run, "_committed_source_hashes", side_effect=current_source_hashes),
+        ):
             root = Path(folder)
             first = run.execute_run(
                 config,
@@ -1998,6 +2120,12 @@ class PreflightTests(unittest.TestCase):
     def test_approved_host_passes_with_machine_readable_checks(self):
         result = evaluate_preflight(self.profile, EXPECTED_COMMIT, FakeProbe())
         self.assertTrue(result["passed"])
+        self.assertEqual(result["dependency_lock_sha256"], TEST_DEPENDENCY_LOCK_SHA256)
+        self.assertEqual(result["expected_distribution_inventory"], TEST_DISTRIBUTION_INVENTORY)
+        self.assertEqual(
+            result["distribution_inventory_difference"],
+            {"additional": [], "missing": [], "version_mismatches": []},
+        )
         self.assertTrue(result["checks"])
         self.assertTrue(all({"name", "expected", "actual", "passed", "reason"} == set(item) for item in result["checks"]))
 
@@ -2027,6 +2155,28 @@ class PreflightTests(unittest.TestCase):
                 self.assertFalse(result["passed"])
                 failures = {item["name"] for item in result["checks"] if not item["passed"]}
                 self.assertIn(expected_failure, failures)
+
+    def test_complete_lock_inventory_rejects_additions_omissions_and_version_drift(self):
+        mutations = {
+            "additional": lambda inventory: inventory.append(
+                {"name": "unapproved-build-tool", "version": "1.0"}
+            ),
+            "missing": lambda inventory: inventory.pop(),
+            "version_mismatches": lambda inventory: inventory[-1].update(version="0.0.0"),
+        }
+        for difference, mutate in mutations.items():
+            with self.subTest(difference=difference):
+                inventory = deepcopy(TEST_DISTRIBUTION_INVENTORY)
+                mutate(inventory)
+                result = evaluate_preflight(
+                    self.profile,
+                    EXPECTED_COMMIT,
+                    FakeProbe(distribution_inventory=inventory),
+                )
+                self.assertFalse(result["passed"])
+                failed = {item["name"] for item in result["checks"] if not item["passed"]}
+                self.assertEqual(failed, {"dependency_lock_inventory"})
+                self.assertTrue(result["distribution_inventory_difference"][difference])
 
     def test_each_kind_of_worktree_change_is_rejected(self):
         statuses = (

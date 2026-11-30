@@ -40,7 +40,10 @@ from .dependency_lock import (
     DEFAULT_HASHED_REQUIREMENTS,
     DEFAULT_LOCK,
     dependency_lock_sha256,
+    expected_runtime_inventory,
+    parse_direct_requirements,
     read_dependency_lock,
+    validate_dependency_lock,
 )
 
 
@@ -317,6 +320,11 @@ def execute_run(
     preflight_probe: SystemProbe | None = None,
 ) -> Path:
     validate_run_id(run_id)
+    validated_dependency_lock = (
+        read_dependency_lock(profile_path=profile_path)
+        if backend.name == "transformers"
+        else None
+    )
     experiment_contract_source: bytes | None = None
     if (experiment_contract is None) != (experiment_contract_path is None):
         raise ValueError("experiment contract and its source path must be provided together")
@@ -345,6 +353,8 @@ def execute_run(
         "source_sha256": _snapshot(run_dir, profile_path),
         "result_classification": "unverified" if backend.name == "transformers" else "mock-only",
     }
+    if validated_dependency_lock is not None:
+        manifest["dependency_lock_sha256"] = dependency_lock_sha256(validated_dependency_lock)
     if experiment_contract is not None and experiment_contract_source is not None:
         experiment_filename = "experiment_contract.json"
         (run_dir / experiment_filename).write_bytes(experiment_contract_source)
@@ -359,7 +369,12 @@ def execute_run(
                 raise ValueError("--expected-commit is required for transformers runs")
             profile = read_profile(profile_path)
             probe = preflight_probe or SystemProbe(REPOSITORY_ROOT, run_dir)
-            preflight = evaluate_preflight(profile, expected_commit, probe)
+            preflight = evaluate_preflight(
+                profile,
+                expected_commit,
+                probe,
+                dependency_lock=validated_dependency_lock,
+            )
             write_json(run_dir / "preflight.json", preflight)
             manifest["preflight"] = {
                 "passed": preflight["passed"],
@@ -400,7 +415,13 @@ def execute_preflight(
     run_dir = output_root / run_id
     run_dir.mkdir(parents=True, exist_ok=False)
     profile = read_profile(profile_path)
-    report = evaluate_preflight(profile, expected_commit, probe or SystemProbe(REPOSITORY_ROOT, run_dir))
+    dependency_lock = read_dependency_lock(profile_path=profile_path)
+    report = evaluate_preflight(
+        profile,
+        expected_commit,
+        probe or SystemProbe(REPOSITORY_ROOT, run_dir),
+        dependency_lock=dependency_lock,
+    )
     report_path = run_dir / "preflight.json"
     write_json(report_path, report)
     return report_path, report
@@ -584,6 +605,47 @@ def _read_prediction_rows(path: Path) -> tuple[list[dict[str, Any]] | None, str 
     return values, None
 
 
+def _artifact_dependency_lock(
+    artifact_path: Path,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """Validate the lock pair and its inputs saved inside one artifact source snapshot."""
+    filenames = {
+        "lock": DEFAULT_LOCK.name,
+        "direct": DEFAULT_DIRECT_REQUIREMENTS.name,
+        "profile": DEFAULT_PROFILE.name,
+        "hashed": DEFAULT_HASHED_REQUIREMENTS.name,
+    }
+    contents: dict[str, bytes] = {}
+    errors: dict[str, str] = {}
+    for label, filename in filenames.items():
+        content, error = _read_regular_bytes(artifact_path / "source" / filename)
+        if error is not None:
+            errors[label] = error
+        elif content is not None:
+            contents[label] = content
+    if errors:
+        return None, {"errors": errors}
+    try:
+        lock = json.loads(contents["lock"])
+        profile = json.loads(contents["profile"])
+        direct = parse_direct_requirements(contents["direct"].decode("utf-8"))
+        validated = validate_dependency_lock(
+            lock,
+            direct,
+            profile,
+            contents["hashed"].decode("utf-8"),
+        )
+        inventory = expected_runtime_inventory(validated)
+        digest = dependency_lock_sha256(validated)
+    except (KeyError, TypeError, UnicodeDecodeError, ValueError) as exc:
+        return None, {"errors": {"validation": f"{type(exc).__name__}: {exc}"}}
+    return validated, {
+        "errors": {},
+        "dependency_lock_sha256": digest,
+        "expected_distribution_inventory": inventory,
+    }
+
+
 def _required_fields(value: dict[str, Any] | None, schema: dict[str, Any]) -> list[str]:
     if value is None:
         return list(schema)
@@ -641,6 +703,7 @@ def qualify_baseline_runs(first: Path, second: Path) -> dict[str, Any]:
     preflights: list[dict[str, Any] | None] = []
     predictions: list[list[dict[str, Any]] | None] = []
     distribution_inventories: list[list[dict[str, str]] | None] = []
+    dependency_lock_hashes: list[str | None] = []
 
     manifest_schema = {
         "schema_version": int,
@@ -654,6 +717,7 @@ def qualify_baseline_runs(first: Path, second: Path) -> dict[str, Any]:
         "git_status": str,
         "environment": dict,
         "source_sha256": dict,
+        "dependency_lock_sha256": str,
         "dataset_selection": dict,
         "chat_template_sha256": str,
         "model_config_sha256": str,
@@ -684,6 +748,12 @@ def qualify_baseline_runs(first: Path, second: Path) -> dict[str, Any]:
         preflights.append(preflight)
         predictions.append(rows)
 
+        artifact_lock, lock_evidence = _artifact_dependency_lock(path)
+        artifact_lock_hash = lock_evidence.get("dependency_lock_sha256")
+        dependency_lock_hashes.append(
+            artifact_lock_hash if isinstance(artifact_lock_hash, str) else None
+        )
+
         inventory, inventory_evidence = _artifact_distribution_inventory(manifest, preflight)
         distribution_inventories.append(inventory)
         _qualification_check(
@@ -693,6 +763,47 @@ def qualify_baseline_runs(first: Path, second: Path) -> dict[str, Any]:
             inventory_evidence,
             inventory is not None,
             "manifest and preflight must contain the same complete canonical Python distribution inventory",
+        )
+        expected_inventory = lock_evidence.get("expected_distribution_inventory")
+        declared_manifest_hash = manifest.get("dependency_lock_sha256") if isinstance(manifest, dict) else None
+        declared_preflight_hash = preflight.get("dependency_lock_sha256") if isinstance(preflight, dict) else None
+        preflight_expected_inventory = (
+            preflight.get("expected_distribution_inventory") if isinstance(preflight, dict) else None
+        )
+        preflight_inventory_difference = (
+            preflight.get("distribution_inventory_difference")
+            if isinstance(preflight, dict)
+            else None
+        )
+        empty_inventory_difference = {
+            "additional": [],
+            "missing": [],
+            "version_mismatches": [],
+        }
+        lock_compliant = (
+            artifact_lock is not None
+            and isinstance(artifact_lock_hash, str)
+            and bool(re.fullmatch(r"[0-9a-f]{64}", artifact_lock_hash))
+            and declared_manifest_hash == artifact_lock_hash
+            and declared_preflight_hash == artifact_lock_hash
+            and preflight_expected_inventory == expected_inventory
+            and preflight_inventory_difference == empty_inventory_difference
+            and inventory == expected_inventory
+        )
+        _qualification_check(
+            checks,
+            f"{prefix}.dependency_lock_compliance",
+            "validated saved lock, matching declarations, and exact runtime inventory",
+            {
+                **lock_evidence,
+                "manifest_dependency_lock_sha256": declared_manifest_hash,
+                "preflight_dependency_lock_sha256": declared_preflight_hash,
+                "preflight_expected_distribution_inventory": preflight_expected_inventory,
+                "preflight_distribution_inventory_difference": preflight_inventory_difference,
+                "observed_distribution_inventory": inventory,
+            },
+            lock_compliant,
+            "the saved lock pair must validate and bind the declared lock hash to the exact runtime inventory",
         )
 
         for kind, error in (
@@ -747,9 +858,17 @@ def qualify_baseline_runs(first: Path, second: Path) -> dict[str, Any]:
         observed = preflight.get("observed") if isinstance(preflight, dict) else None
         reevaluated_checks = None
         try:
-            if isinstance(saved_profile, dict) and isinstance(expected_commit, str) and isinstance(observed, dict):
+            if (
+                isinstance(saved_profile, dict)
+                and isinstance(expected_commit, str)
+                and isinstance(observed, dict)
+                and artifact_lock is not None
+            ):
                 reevaluated_checks = evaluate_preflight(
-                    saved_profile, expected_commit, _SavedProbe(observed)
+                    saved_profile,
+                    expected_commit,
+                    _SavedProbe(observed),
+                    dependency_lock=artifact_lock,
                 )["checks"]
         except (AttributeError, IndexError, KeyError, TypeError, ValueError):
             pass
@@ -1049,6 +1168,7 @@ def qualify_baseline_runs(first: Path, second: Path) -> dict[str, Any]:
         "contract_sha256",
         "git_commit",
         "source_sha256",
+        "dependency_lock_sha256",
         "dataset_selection",
         "chat_template_sha256",
         "model_config_sha256",
@@ -1085,6 +1205,15 @@ def qualify_baseline_runs(first: Path, second: Path) -> dict[str, Any]:
         distribution_inventories[0] is not None
         and distribution_inventories[0] == distribution_inventories[1],
         "both runs must use the same complete Python distribution inventory",
+    )
+    _qualification_check(
+        checks,
+        "pair.same_dependency_lock",
+        "identical validated dependency lock hash",
+        dependency_lock_hashes,
+        dependency_lock_hashes[0] is not None
+        and dependency_lock_hashes[0] == dependency_lock_hashes[1],
+        "both runs must be bound to the same validated dependency lock",
     )
 
     signatures = []
@@ -1290,6 +1419,7 @@ def qualify_experiment_artifacts(
     for field in (
         "contract_sha256",
         "contract",
+        "dependency_lock_sha256",
         "dataset_selection",
         "chat_template_sha256",
         "model_config_sha256",
@@ -1375,6 +1505,7 @@ def qualify_experiment_artifacts(
             "git_commit": manifest.get("git_commit"),
             "git_status": manifest.get("git_status"),
             "source_sha256": manifest.get("source_sha256"),
+            "dependency_lock_sha256": manifest.get("dependency_lock_sha256"),
         }
         if isinstance(manifest, dict)
         else None
