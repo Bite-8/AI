@@ -72,7 +72,9 @@ Repositoryが現在実装するAWS操作は、固定targetの`status`、通常�
 
 各runはcommit、作業ツリー、環境、依存、GPU、source hash、時間、peak memory、予測、metric、成否をrun ID別artifactへ保存する。作業ツリーはtracked・staged変更だけでなく、Gitがignoreしていないuntracked fileとdirectoryも含めて空でなければならない。artifact、virtual environment、log、bytecode等の生成物境界はRepositoryの`.gitignore`に従う。source snapshotにはrunnerが直接実行・importする`mark2/__init__.py`、`config.py`、`environment.py`、`dependency_lock.py`、`run.py`、direct requirements、dependency lock、hash付きrequirements、execution profileを保存する。mock結果は`mock-only`、未実行の実機結果は`unverified`として区別する。
 
-execution profileの7件のexact pinはmodel/dataset取得前に期待versionを判定するdirect dependency gateである。これとは別に、Python packaging metadataから隔離環境内の全installed distributionをcanonical project nameとversionの整列済みinventoryとして収集し、preflightの`observed.distribution_inventory`とrun manifestの`environment.distribution_inventory`へ保存する。metadata取得失敗、不正または空のname/version、canonical name重複はclean evidenceへ変換せず失敗する。qualificationは各run内で両inventoryのtyped schemaと一致を検査し、baseline 2 runでは完全一致、controlled experimentではbaseline/variant 4 runすべての完全一致を要求する。列挙順だけの違いは正規化するが、transitive distributionを含む追加・欠落・version差やartifact片側の改ざんは不適格であり、reportのinventory evidenceから差を確認できる。
+execution profileの7件のexact pinはmodel/dataset取得前に期待versionを判定するdirect dependency gateである。これとは別に、Python packaging metadataから隔離環境内の全installed distributionをcanonical project nameとversionの整列済みinventoryとして収集し、preflightの`observed.distribution_inventory`とrun manifestの`environment.distribution_inventory`へ保存する。metadata取得失敗、不正または空のname/version、canonical name重複はclean evidenceへ変換せず失敗する。transformers preflightはRepositoryのlock pairを検証し、そこから導出した全82 distributionの期待name/version inventoryと実測inventoryの完全一致をmodel/dataset取得前に要求する。追加、欠落、version差は`distribution_inventory_difference`へmachine-readableに保存し、7件のdirect pinだけが一致してもfail closedとなる。lock外の`pip`等の構築toolも黙示的には許容せず、runtimeに残すならdependency lockのreview済み変更が必要である。
+
+run manifestとpreflightは、検証した`dependency-lock.json`のcanonical JSON SHA-256を`dependency_lock_sha256`として保存する。qualificationは各artifact内のsource snapshotに保存されたlock、direct requirements、hash付きrequirements、execution profileを再検証し、その期待inventory、manifest/preflightのhash宣言、両方の実測inventoryが一致することを要求する。source snapshot自体はrecorded commitの同じfile hashへ結び付けられる。baseline 2 runまたはcontrolled experiment 4 runが同じ未承認distribution差を共有していても、run間一致を承認の代用にはせず不適格とする。列挙順だけの違いは正規化するが、追加・欠落・version差、hash宣言欠落、保存sourceまたはrecorded commitの改ざんは拒否される。
 
 ## 固定targetのPython dependency lock
 
@@ -81,8 +83,8 @@ execution profileの7件のexact pinはmodel/dataset取得前に期待versionを
 役割は次のように分離する。
 
 - `requirements.txt`とexecution profile: model/dataset取得前に照合する7件のdirect dependency gate
-- `dependency-lock.json`と`requirements.lock`: 固定targetの隔離環境を同じtransitive closureと承認済みwheel contentから再構築する入力
-- preflight/manifestのdistribution inventory: 実際にrunした環境の全distributionを残す実測証拠
+- `dependency-lock.json`と`requirements.lock`: 固定targetの隔離環境を同じtransitive closureと承認済みwheel contentから再構築し、runtime gateの期待inventoryを導出する入力
+- preflight/manifestのdistribution inventoryとlock SHA-256: 実際にrunした全distributionと、適用した承認済みlockを残す実測・identity証拠
 
 環境構築前にnetworkやinstallを伴わないcheckを行い、固定target上ではhash検証を強制したlockだけを使う。`requirements.txt`を環境構築へ直接渡してresolverを暗黙に再実行してはならない。
 
@@ -217,7 +219,7 @@ python3 -m mark2.run preflight \
   --run-id baseline-preflight
 ```
 
-preflightは各条件の期待値、実測値、合否、理由に加え、全installed Python distributionのinventoryを`artifacts/mark2/baseline-preflight/preflight.json`へ保存する。全条件合格時だけexit code 0となる。失敗時もartifactは残り、同じrun IDでは上書きしない。CPU-only hostで実行した場合はCUDA/GPU条件を理由としてdownload前にnon-zeroで停止する。
+preflightは各条件の期待値、実測値、合否、理由に加え、全installed Python distributionのinventory、validated lockのcanonical SHA-256、lockから導出した期待inventory、追加・欠落・version差を`artifacts/mark2/baseline-preflight/preflight.json`へ保存する。全条件合格時だけexit code 0となる。失敗時もartifactは残り、同じrun IDでは上書きしない。CPU-only host、lock外distribution、locked distributionの欠落またはversion差がある場合は、model/dataset取得前にnon-zeroで停止する。
 
 preflightのJSONが合格であることを確認してから、同じcommit・machineで実機runを2回行う。本実行もdownload前に同じgateを再評価するため、承認commitを各runへ渡す。
 
@@ -236,7 +238,7 @@ python3 -m mark2.run qualify \
   --output artifacts/mark2/baseline-qualification.json
 ```
 
-`compare`はmockを含むoffline bookkeeping向けの再現性比較であり、実機baselineの採用判定ではない。実機2 run後は必ず`qualify`を実行する。`qualify`は各runの分類・preflight・contract・source・dataset selection・prediction・metric・model artifact、manifest/preflight間の完全distribution inventoryの内部整合性と、2 run間のrun ID、commit、tracked・staged・non-ignored untracked entryのないclean worktree、direct dependency・完全distribution inventory・GPU条件、各hash、予測、accuracy差を検査する。全checkの名前、期待値、実測値、理由、合否と総合`eligible`判定をJSONへ保存し、1件でも不合格ならnon-zeroで終了する。mock-only、unverified、非transformers artifactはここで拒否される。
+`compare`はmockを含むoffline bookkeeping向けの再現性比較であり、実機baselineの採用判定ではない。実機2 run後は必ず`qualify`を実行する。`qualify`は各runの分類・preflight・contract・source・dataset selection・prediction・metric・model artifact、保存lock pairの再検証、lock SHA-256宣言、lock期待inventoryとmanifest/preflight実測inventoryの完全一致、および2 run間のrun ID、commit、tracked・staged・non-ignored untracked entryのないclean worktree、direct dependency・GPU条件、各hash、予測、accuracy差を検査する。全checkの名前、期待値、実測値、理由、合否と総合`eligible`判定をJSONへ保存し、1件でも不合格ならnon-zeroで終了する。mock-only、unverified、非transformers artifact、または両runに共通する未承認distribution差もここで拒否される。
 
 `baseline-qualification.json`の`eligible`がtrueであることを確認し、実機runのartifact path、commit、accuracy、同JSONをIssue #30へ記録する。falseの場合は不合格checkの`reason`を記録して停止し、artifactをbaselineとして採用しない。
 

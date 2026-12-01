@@ -13,6 +13,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .dependency_lock import (
+    dependency_lock_sha256,
+    expected_runtime_inventory,
+    read_dependency_lock,
+)
+
 
 PACKAGE_NAMES = (
     "torch",
@@ -209,12 +215,71 @@ def _check(name: str, expected: Any, actual: Any, passed: bool, reason: str) -> 
     return {"name": name, "expected": expected, "actual": actual, "passed": passed, "reason": reason}
 
 
-def evaluate_preflight(profile: dict[str, Any], expected_commit: str, probe: SystemProbe) -> dict[str, Any]:
+def _inventory_difference(
+    expected: list[dict[str, str]], actual: list[dict[str, str]]
+) -> dict[str, Any]:
+    expected_versions = {item["name"]: item["version"] for item in expected}
+    actual_versions = {item["name"]: item["version"] for item in actual}
+    return {
+        "additional": [
+            {"name": name, "version": actual_versions[name]}
+            for name in sorted(set(actual_versions) - set(expected_versions))
+        ],
+        "missing": [
+            {"name": name, "version": expected_versions[name]}
+            for name in sorted(set(expected_versions) - set(actual_versions))
+        ],
+        "version_mismatches": [
+            {
+                "name": name,
+                "expected": expected_versions[name],
+                "actual": actual_versions[name],
+            }
+            for name in sorted(set(expected_versions) & set(actual_versions))
+            if expected_versions[name] != actual_versions[name]
+        ],
+    }
+
+
+def evaluate_preflight(
+    profile: dict[str, Any],
+    expected_commit: str,
+    probe: SystemProbe,
+    *,
+    dependency_lock: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Evaluate every host requirement and return a complete diagnostic report."""
     if not FULL_SHA.fullmatch(expected_commit):
         raise ValueError("expected commit must be a full 40-character lowercase commit SHA")
+    validated_lock = dependency_lock if dependency_lock is not None else read_dependency_lock()
+    expected_inventory = expected_runtime_inventory(validated_lock)
+    lock_sha256 = dependency_lock_sha256(validated_lock)
     actual = probe.snapshot()
     checks: list[dict[str, Any]] = []
+
+    inventory_error = None
+    try:
+        actual_inventory = normalize_distribution_inventory(actual.get("distribution_inventory"))
+    except ValueError as exc:
+        actual_inventory = None
+        inventory_error = str(exc)
+    inventory_difference = (
+        _inventory_difference(expected_inventory, actual_inventory)
+        if actual_inventory is not None
+        else {"error": inventory_error}
+    )
+    checks.append(
+        _check(
+            "dependency_lock_inventory",
+            expected_inventory,
+            {
+                "inventory": actual_inventory,
+                "difference": inventory_difference,
+            },
+            actual_inventory == expected_inventory,
+            "the complete runtime distribution inventory must exactly match the validated dependency lock",
+        )
+    )
 
     commit = actual["git_commit"]
     checks.append(_check("git_commit", expected_commit, commit, commit == expected_commit, "checkout must match approved commit"))
@@ -263,6 +328,9 @@ def evaluate_preflight(profile: dict[str, Any], expected_commit: str, probe: Sys
         "checked_at_utc": datetime.now(timezone.utc).isoformat(),
         "passed": all(item["passed"] for item in checks),
         "expected_commit": expected_commit,
+        "dependency_lock_sha256": lock_sha256,
+        "expected_distribution_inventory": expected_inventory,
+        "distribution_inventory_difference": inventory_difference,
         "profile": profile,
         "observed": actual,
         "checks": checks,

@@ -339,6 +339,25 @@ def read_dependency_lock(
     return validate_dependency_lock(lock, direct, profile, hashed)
 
 
+def expected_runtime_inventory(lock: dict[str, Any]) -> list[dict[str, str]]:
+    """Derive the one approved runtime name/version inventory from a validated lock."""
+    packages = lock.get("packages")
+    if not isinstance(packages, list) or not packages:
+        raise ValueError("validated dependency lock must contain packages")
+    inventory: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for index, entry in enumerate(packages):
+        if not isinstance(entry, dict):
+            raise ValueError(f"packages[{index}] must be an object")
+        name = canonical_project_name(entry.get("name"), f"packages[{index}].name")
+        version = _exact_version(entry.get("version"), f"packages[{index}].version")
+        if name in seen:
+            raise ValueError(f"dependency lock contains duplicate canonical project name: {name}")
+        seen.add(name)
+        inventory.append({"name": name, "version": version})
+    return sorted(inventory, key=lambda item: item["name"])
+
+
 def dependency_lock_sha256(lock: Any) -> str:
     payload = json.dumps(lock, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
