@@ -1,0 +1,200 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+
+from mark2 import dependency_lock, runtime_builder
+
+
+LOCK = dependency_lock.read_dependency_lock()
+INVENTORY = dependency_lock.expected_runtime_inventory(LOCK)
+
+
+class FakeRun:
+    def __init__(self, *, pip_version="26.0", inventory=None, fail=None, target_python="3.14"):
+        self.pip_version = pip_version
+        self.inventory = deepcopy(INVENTORY if inventory is None else inventory)
+        self.fail = fail
+        self.target_python = target_python
+        self.calls = []
+
+    def __call__(self, args, **kwargs):
+        args = list(args)
+        self.calls.append((args, kwargs))
+        if args[-2:] == ["pip", "--version"]:
+            return subprocess.CompletedProcess(
+                args, 0, f"pip {self.pip_version} from /builder/pip (python 3.14)\n", ""
+            )
+        if "venv" in args:
+            staging = Path(args[-1])
+            (staging / "bin").mkdir(parents=True)
+            (staging / "bin" / "python").touch()
+            return subprocess.CompletedProcess(args, 1 if self.fail == "venv" else 0, "", "failed")
+        if "install" in args:
+            return subprocess.CompletedProcess(args, 1 if self.fail == "install" else 0, "", "failed")
+        if len(args) > 1 and args[1] == "-I":
+            if args[-1] == runtime_builder.IDENTITY_PROGRAM:
+                identity = {
+                    "platform_system": "Linux",
+                    "platform_machine": "x86_64",
+                    "implementation": "cpython",
+                    "python_version": self.target_python,
+                    "abi": "cp314",
+                }
+                return subprocess.CompletedProcess(args, 0, json.dumps(identity), "")
+            if self.fail == "inventory-command":
+                return subprocess.CompletedProcess(args, 1, "", "failed")
+            output = "not-json" if self.fail == "inventory-json" else json.dumps(self.inventory)
+            return subprocess.CompletedProcess(args, 0, output, "")
+        raise AssertionError(f"unexpected command: {args}")
+
+
+def fixed_identity():
+    return runtime_builder.RuntimeIdentity(
+        platform_system="Linux",
+        platform_machine="x86_64",
+        implementation="cpython",
+        python_version="3.14",
+        abi="cp314",
+        executable="/fixed/python3.14",
+    )
+
+
+class RuntimeBuilderTests(unittest.TestCase):
+    def build(self, root, fake, **kwargs):
+        return runtime_builder.build_runtime(
+            Path(root) / "runtime",
+            identity=fixed_identity(),
+            run=fake,
+            process_environment={"PATH": "/usr/bin"},
+            **kwargs,
+        )
+
+    def test_builds_seedless_environment_and_reports_machine_readable_identity(self):
+        fake = FakeRun()
+        with tempfile.TemporaryDirectory() as folder:
+            result = self.build(folder, fake)
+            destination = Path(folder) / "runtime"
+            self.assertTrue(destination.is_dir())
+            self.assertEqual(result["status"], "built")
+            self.assertEqual(result["package_count"], 82)
+            self.assertEqual(result["destination"], str(destination))
+            self.assertEqual(result["interpreter"]["executable"], str(destination / "bin" / "python"))
+            self.assertEqual(result["builder"]["pip_version"], "26.0")
+            self.assertEqual(
+                result["dependency_lock_sha256"], dependency_lock.dependency_lock_sha256(LOCK)
+            )
+
+        commands = [call[0] for call in fake.calls]
+        self.assertEqual(commands[0], ["/fixed/python3.14", "-m", "pip", "--version"])
+        self.assertEqual(commands[1][1:5], ["-m", "venv", "--without-pip", commands[1][4]])
+        self.assertEqual(commands[2][1:3], ["-I", "-c"])
+        install = commands[3]
+        self.assertEqual(install[:6], ["/fixed/python3.14", "-m", "pip", "--isolated", "--disable-pip-version-check", "--python"])
+        for required in (
+            "--no-input",
+            "--require-hashes",
+            "--only-binary=:all:",
+            "--index-url=https://pypi.org/simple",
+            "--no-deps",
+        ):
+            self.assertIn(required, install)
+        self.assertEqual(commands[4][1:3], ["-I", "-c"])
+        install_environment = fake.calls[3][1]["env"]
+        self.assertEqual(install_environment["PIP_CONFIG_FILE"], "/dev/null")
+        self.assertEqual(install_environment["PYTHONNOUSERSITE"], "1")
+
+    def test_rejects_target_mismatch_before_commands_or_destination_creation(self):
+        fake = FakeRun()
+        bad = fixed_identity().__class__(**{**fixed_identity().__dict__, "python_version": "3.13"})
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "fixed target"):
+                runtime_builder.build_runtime(Path(folder) / "runtime", identity=bad, run=fake)
+            self.assertFalse((Path(folder) / "runtime").exists())
+        self.assertEqual(fake.calls, [])
+
+    def test_rejects_pip_mismatch_without_creating_staging(self):
+        fake = FakeRun(pip_version="25.3")
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "pip must be 26.0"):
+                self.build(folder, fake)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_rejects_target_interpreter_mismatch_before_install(self):
+        fake = FakeRun(target_python="3.13")
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(ValueError, "fixed target"):
+                self.build(folder, fake)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+        self.assertEqual(len(fake.calls), 3)
+        self.assertNotIn("install", [argument for call, _ in fake.calls for argument in call])
+
+    def test_rejects_existing_destination_before_builder_command(self):
+        fake = FakeRun()
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "runtime").mkdir()
+            with self.assertRaises(FileExistsError):
+                self.build(folder, fake)
+        self.assertEqual(fake.calls, [])
+
+    def test_rejects_invalid_lock_before_commands_or_filesystem_changes(self):
+        fake = FakeRun()
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            runtime_builder, "read_dependency_lock", side_effect=ValueError("invalid lock")
+        ):
+            with self.assertRaisesRegex(ValueError, "invalid lock"):
+                self.build(folder, fake)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+        self.assertEqual(fake.calls, [])
+
+    def test_install_failure_removes_owned_staging_and_does_not_publish(self):
+        fake = FakeRun(fail="install")
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(RuntimeError, "command failed"):
+                self.build(folder, fake)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_inventory_addition_missing_and_version_difference_fail_closed(self):
+        cases = {
+            "additional": INVENTORY + [{"name": "unreviewed", "version": "1.0"}],
+            "missing": INVENTORY[1:],
+            "version_mismatches": [
+                {**item, "version": "999"} if index == 0 else item
+                for index, item in enumerate(INVENTORY)
+            ],
+        }
+        for expected, inventory in cases.items():
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.build(folder, FakeRun(inventory=inventory))
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_invalid_inventory_metadata_and_json_fail_closed(self):
+        cases = (
+            FakeRun(inventory=[{"name": "not_canonical", "version": "1"}]),
+            FakeRun(fail="inventory-json"),
+        )
+        for fake in cases:
+            with self.subTest(fail=fake.fail), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaises(ValueError):
+                    self.build(folder, fake)
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_cleanup_failure_is_reported_and_incomplete_environment_is_not_published(self):
+        fake = FakeRun(fail="install")
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            runtime_builder.shutil, "rmtree", side_effect=OSError("denied")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "failed to clean owned staging"):
+                self.build(folder, fake)
+            entries = list(Path(folder).iterdir())
+            self.assertEqual(len(entries), 1)
+            self.assertTrue(entries[0].name.startswith(".runtime.building-"))
+
+
+if __name__ == "__main__":
+    unittest.main()
