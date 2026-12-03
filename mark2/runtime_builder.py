@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import json
 import os
 import platform
@@ -30,6 +32,8 @@ from .environment import normalize_distribution_inventory
 APPROVED_PIP_VERSION = "26.0"
 APPROVED_INDEX = "https://pypi.org/simple"
 PIP_VERSION = re.compile(r"^pip ([^ ]+) from .+ \(python [^)]+\)$")
+AT_FDCWD = -100
+RENAME_NOREPLACE = 1
 
 INVENTORY_PROGRAM = r"""
 import importlib.metadata
@@ -206,6 +210,35 @@ def _remove_owned_staging(path: Path) -> None:
         raise RuntimeError(f"failed to clean owned staging directory: {path}") from exc
 
 
+def _publish_no_replace(staging: Path, destination: Path) -> None:
+    """Atomically publish staging without replacing any destination entry."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as exc:
+        raise RuntimeError("platform does not provide atomic no-replace rename") from exc
+    renameat2.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    )
+    renameat2.restype = ctypes.c_int
+    if renameat2(
+        AT_FDCWD,
+        os.fsencode(staging),
+        AT_FDCWD,
+        os.fsencode(destination),
+        RENAME_NOREPLACE,
+    ) == 0:
+        return
+    error = ctypes.get_errno()
+    if error in {errno.EEXIST, errno.ENOTEMPTY}:
+        raise FileExistsError(error, os.strerror(error), destination)
+    raise OSError(error, os.strerror(error), destination)
+
+
 def build_runtime(
     destination: Path,
     *,
@@ -280,9 +313,7 @@ def build_runtime(
                 ),
             }
             raise ValueError("runtime distribution inventory differs from the lock: " + json.dumps(difference))
-        if resolved_destination.exists() or resolved_destination.is_symlink():
-            raise FileExistsError(f"destination appeared during build: {resolved_destination}")
-        staging.rename(resolved_destination)
+        _publish_no_replace(staging, resolved_destination)
     except BaseException:
         _remove_owned_staging(staging)
         raise

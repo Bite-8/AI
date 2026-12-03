@@ -88,7 +88,7 @@ run manifestとpreflightは、検証した`dependency-lock.json`のcanonical JSO
 
 環境構築は固定target上のLinux x86_64 / CPython 3.14 interpreterから行う。そのinterpreterに外部builderとしてpip 26.0を用意するが、runtime環境自体は`venv --without-pip`で作り、pipを含むbuild toolをseedしない。構築入口はlock pair、target identity、builder pip、既存でないdestinationをnetwork accessとdestination作成より前に検証する。外部pipはshellを介さず、isolated mode、公開PyPI、binary-only、hash必須、dependency解決無効で、review済み82件だけを一時環境へ導入する。
 
-install後は一時環境のinterpreter自身が全distribution metadataを列挙し、lock由来のcanonical name / exact version inventoryと完全一致した場合だけdestinationへ公開する。追加、欠落、version差、不正metadataは失敗となる。既存destinationは上書きしない。失敗時は入口が所有する同一parent内の`.NAME.building-*`だけを削除し、不完全な環境をdestinationとして残さない。cleanup自体が失敗した場合はpathを含むerrorで停止するため、手動確認なしに再実行しない。
+install後は一時環境のinterpreter自身が全distribution metadataを列挙し、lock由来のcanonical name / exact version inventoryと完全一致した場合だけdestinationへ公開する。追加、欠落、version差、不正metadataは失敗となる。公開はLinuxのatomic no-replace renameを使うため、構築中に別processがdestinationを作成しても置換せず失敗する。失敗時は入口が所有する同一parent内の`.NAME.building-*`だけを削除し、不完全な環境をdestinationとして残さない。cleanup自体が失敗した場合はpathを含むerrorで停止するため、手動確認なしに再実行しない。
 
 ```bash
 python3 -m mark2.run check-dependency-lock

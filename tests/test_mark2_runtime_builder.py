@@ -158,6 +158,27 @@ class RuntimeBuilderTests(unittest.TestCase):
                 self.build(folder, fake)
             self.assertEqual(list(Path(folder).iterdir()), [])
 
+    def test_destination_created_at_publish_boundary_is_not_replaced(self):
+        fake = FakeRun()
+        publish = runtime_builder._publish_no_replace
+        with tempfile.TemporaryDirectory() as folder:
+            destination = Path(folder) / "runtime"
+
+            def race(staging, target):
+                self.assertEqual(target, destination)
+                target.mkdir()
+                publish(staging, target)
+
+            with patch.object(runtime_builder, "_publish_no_replace", side_effect=race):
+                with self.assertRaises(FileExistsError):
+                    self.build(folder, fake)
+
+            self.assertTrue(destination.is_dir())
+            self.assertEqual(list(destination.iterdir()), [])
+            self.assertEqual(
+                [entry.name for entry in Path(folder).iterdir() if entry != destination], []
+            )
+
     def test_inventory_addition_missing_and_version_difference_fail_closed(self):
         cases = {
             "additional": INVENTORY + [{"name": "unreviewed", "version": "1.0"}],
