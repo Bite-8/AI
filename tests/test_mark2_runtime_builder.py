@@ -14,11 +14,20 @@ INVENTORY = dependency_lock.expected_runtime_inventory(LOCK)
 
 
 class FakeRun:
-    def __init__(self, *, pip_version="26.0", inventory=None, fail=None, target_python="3.14"):
+    def __init__(
+        self,
+        *,
+        pip_version="26.0",
+        inventory=None,
+        fail=None,
+        target_python="3.14",
+        before_install=None,
+    ):
         self.pip_version = pip_version
         self.inventory = deepcopy(INVENTORY if inventory is None else inventory)
         self.fail = fail
         self.target_python = target_python
+        self.before_install = before_install
         self.calls = []
 
     def __call__(self, args, **kwargs):
@@ -34,6 +43,8 @@ class FakeRun:
             (staging / "bin" / "python").touch()
             return subprocess.CompletedProcess(args, 1 if self.fail == "venv" else 0, "", "failed")
         if "install" in args:
+            if self.before_install is not None:
+                self.before_install(args)
             return subprocess.CompletedProcess(args, 1 if self.fail == "install" else 0, "", "failed")
         if len(args) > 1 and args[1] == "-I":
             if args[-1] == runtime_builder.IDENTITY_PROGRAM:
@@ -157,6 +168,40 @@ class RuntimeBuilderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "command failed"):
                 self.build(folder, fake)
             self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_install_uses_validated_lock_when_source_requirements_changes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "requirements.lock"
+            original = dependency_lock.DEFAULT_HASHED_REQUIREMENTS.read_text(encoding="utf-8")
+            source.write_text(original, encoding="utf-8")
+            observed = {}
+            replacement = original.replace(
+                LOCK["packages"][0]["artifact"]["sha256"], "0" * 64, 1
+            )
+            self.assertNotEqual(replacement, original)
+
+            def replace_source_and_read_install_input(args):
+                source.write_text(replacement, encoding="utf-8")
+                requirement_argument = next(
+                    argument for argument in args if argument.startswith("--requirement=")
+                )
+                install_path = Path(requirement_argument.split("=", 1)[1])
+                observed["path"] = install_path
+                observed["content"] = install_path.read_text(encoding="utf-8")
+
+            self.build(
+                folder,
+                FakeRun(before_install=replace_source_and_read_install_input),
+                requirements_path=source,
+            )
+
+            self.assertNotEqual(observed["path"], source)
+            self.assertEqual(
+                observed["content"], runtime_builder._render_validated_requirements(LOCK)
+            )
+            self.assertFalse(
+                (Path(folder) / "runtime" / ".mark2-validated-requirements.lock").exists()
+            )
 
     def test_destination_created_at_publish_boundary_is_not_replaced(self):
         fake = FakeRun()

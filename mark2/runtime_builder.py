@@ -201,6 +201,18 @@ def _target_identity(run: Run, interpreter: Path) -> RuntimeIdentity:
     return identity
 
 
+def _render_validated_requirements(validated_lock: Mapping[str, Any]) -> str:
+    """Render a pip input from the already validated lock object."""
+    packages = sorted(validated_lock["packages"], key=lambda item: item["name"])
+    lines = [f"--index-url {APPROVED_INDEX}", "--only-binary :all:"]
+    lines.extend(
+        f'{package["name"]}=={package["version"]} '
+        f'--hash=sha256:{package["artifact"]["sha256"]}'
+        for package in packages
+    )
+    return "\n".join(lines) + "\n"
+
+
 def _remove_owned_staging(path: Path) -> None:
     if not path.exists() and not path.is_symlink():
         return
@@ -284,6 +296,11 @@ def build_runtime(
         if not interpreter.is_file():
             raise RuntimeError("seedless environment did not create bin/python")
         target_identity = _target_identity(run, interpreter)
+        install_requirements = staging / ".mark2-validated-requirements.lock"
+        install_requirements.write_text(
+            _render_validated_requirements(validated_lock), encoding="utf-8"
+        )
+        install_requirements.chmod(0o400)
         install = [
             runtime_identity.executable,
             "-m",
@@ -298,9 +315,10 @@ def build_runtime(
             "--only-binary=:all:",
             f"--index-url={APPROVED_INDEX}",
             "--no-deps",
-            f"--requirement={requirements_path.resolve()}",
+            f"--requirement={install_requirements}",
         ]
         _run_checked(run, install, environment=environment)
+        install_requirements.unlink()
         actual_inventory = _inventory(run, interpreter)
         if actual_inventory != expected_inventory:
             expected = {item["name"]: item["version"] for item in expected_inventory}

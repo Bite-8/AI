@@ -86,7 +86,7 @@ run manifestとpreflightは、検証した`dependency-lock.json`のcanonical JSO
 - `dependency-lock.json`と`requirements.lock`: 固定targetの隔離環境を同じtransitive closureと承認済みwheel contentから再構築し、runtime gateの期待inventoryを導出する入力
 - preflight/manifestのdistribution inventoryとlock SHA-256: 実際にrunした全distributionと、適用した承認済みlockを残す実測・identity証拠
 
-環境構築は固定target上のLinux x86_64 / CPython 3.14 interpreterから行う。そのinterpreterに外部builderとしてpip 26.0を用意するが、runtime環境自体は`venv --without-pip`で作り、pipを含むbuild toolをseedしない。構築入口はlock pair、target identity、builder pip、既存でないdestinationをnetwork accessとdestination作成より前に検証する。外部pipはshellを介さず、isolated mode、公開PyPI、binary-only、hash必須、dependency解決無効で、review済み82件だけを一時環境へ導入する。
+環境構築は固定target上のLinux x86_64 / CPython 3.14 interpreterから行う。そのinterpreterに外部builderとしてpip 26.0を用意するが、runtime環境自体は`venv --without-pip`で作り、pipを含むbuild toolをseedしない。構築入口はlock pair、target identity、builder pip、既存でないdestinationをnetwork accessとdestination作成より前に検証する。外部pipはshellを介さず、isolated mode、公開PyPI、binary-only、hash必須、dependency解決無効で、review済み82件だけを一時環境へ導入する。pipへ渡すrequirementsは検証済みlock objectからtool所有の一時pathへ生成するため、検証後にRepository側の`requirements.lock`が差し替えられてもinstall入力にはならない。一時requirementsはinstall成功後に削除し、完成runtimeへ残さない。
 
 install後は一時環境のinterpreter自身が全distribution metadataを列挙し、lock由来のcanonical name / exact version inventoryと完全一致した場合だけdestinationへ公開する。追加、欠落、version差、不正metadataは失敗となる。公開はLinuxのatomic no-replace renameを使うため、構築中に別processがdestinationを作成しても置換せず失敗する。失敗時は入口が所有する同一parent内の`.NAME.building-*`だけを削除し、不完全な環境をdestinationとして残さない。cleanup自体が失敗した場合はpathを含むerrorで停止するため、手動確認なしに再実行しない。
 
