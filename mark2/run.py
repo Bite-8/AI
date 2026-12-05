@@ -1886,6 +1886,14 @@ def build_parser() -> argparse.ArgumentParser:
     check_lock.add_argument("--requirements", type=Path, default=DEFAULT_DIRECT_REQUIREMENTS)
     check_lock.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
     check_lock.add_argument("--hashed-requirements", type=Path, default=DEFAULT_HASHED_REQUIREMENTS)
+    build = commands.add_parser(
+        "build-runtime", help="build and publish the fixed-target seedless runtime environment"
+    )
+    build.add_argument("--destination", type=Path, required=True)
+    build.add_argument("--lock", type=Path, default=DEFAULT_LOCK)
+    build.add_argument("--requirements", type=Path, default=DEFAULT_DIRECT_REQUIREMENTS)
+    build.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
+    build.add_argument("--hashed-requirements", type=Path, default=DEFAULT_HASHED_REQUIREMENTS)
     preflight = commands.add_parser("preflight", help="validate the host without model or dataset downloads")
     preflight.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
     preflight.add_argument("--expected-commit", required=True)
@@ -1957,6 +1965,18 @@ def main() -> int:
                     indent=2,
                 )
             )
+            return 0
+        if args.command == "build-runtime":
+            from .runtime_builder import build_runtime
+
+            result = build_runtime(
+                args.destination,
+                lock_path=args.lock,
+                requirements_path=args.hashed_requirements,
+                direct_requirements_path=args.requirements,
+                profile_path=args.profile,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
             return 0
         if args.command == "compare":
             result = compare_runs(args.first, args.second)
