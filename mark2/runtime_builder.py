@@ -159,8 +159,16 @@ def _validate_destination(destination: Path) -> tuple[Path, str]:
     return resolved, destination.name
 
 
-def _builder_pip_version(run: Run, executable: str) -> str:
-    result = _run_checked(run, [executable, "-m", "pip", "--version"])
+def _builder_pip_version(
+    run: Run,
+    executable: str,
+    environment: Mapping[str, str],
+) -> str:
+    result = _run_checked(
+        run,
+        [executable, "-I", "-m", "pip", "--version"],
+        environment=environment,
+    )
     match = PIP_VERSION.fullmatch(result.stdout.strip())
     if not match:
         raise ValueError("builder pip returned an unrecognized version response")
@@ -274,9 +282,9 @@ def build_runtime(
     runtime_identity = identity or current_runtime_identity()
     _validate_identity(runtime_identity)
     resolved_destination, destination_name = _validate_destination(destination)
-    pip_version = _builder_pip_version(run, runtime_identity.executable)
-
     environment = dict(process_environment if process_environment is not None else os.environ)
+    for name in ("PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE"):
+        environment.pop(name, None)
     environment.update(
         {
             "PIP_CONFIG_FILE": os.devnull,
@@ -285,6 +293,7 @@ def build_runtime(
             "PYTHONNOUSERSITE": "1",
         }
     )
+    pip_version = _builder_pip_version(run, runtime_identity.executable, environment)
     staging = Path(tempfile.mkdtemp(prefix=f".{destination_name}.building-", dir=resolved_destination.parent))
     try:
         _run_checked(
@@ -303,6 +312,7 @@ def build_runtime(
         install_requirements.chmod(0o400)
         install = [
             runtime_identity.executable,
+            "-I",
             "-m",
             "pip",
             "--isolated",

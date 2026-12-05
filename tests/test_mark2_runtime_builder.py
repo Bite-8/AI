@@ -76,11 +76,12 @@ def fixed_identity():
 
 class RuntimeBuilderTests(unittest.TestCase):
     def build(self, root, fake, **kwargs):
+        process_environment = kwargs.pop("process_environment", {"PATH": "/usr/bin"})
         return runtime_builder.build_runtime(
             Path(root) / "runtime",
             identity=fixed_identity(),
             run=fake,
-            process_environment={"PATH": "/usr/bin"},
+            process_environment=process_environment,
             **kwargs,
         )
 
@@ -100,11 +101,11 @@ class RuntimeBuilderTests(unittest.TestCase):
             )
 
         commands = [call[0] for call in fake.calls]
-        self.assertEqual(commands[0], ["/fixed/python3.14", "-m", "pip", "--version"])
+        self.assertEqual(commands[0], ["/fixed/python3.14", "-I", "-m", "pip", "--version"])
         self.assertEqual(commands[1][1:5], ["-m", "venv", "--without-pip", commands[1][4]])
         self.assertEqual(commands[2][1:3], ["-I", "-c"])
         install = commands[3]
-        self.assertEqual(install[:6], ["/fixed/python3.14", "-m", "pip", "--isolated", "--disable-pip-version-check", "--python"])
+        self.assertEqual(install[:7], ["/fixed/python3.14", "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--python"])
         for required in (
             "--no-input",
             "--require-hashes",
@@ -117,6 +118,27 @@ class RuntimeBuilderTests(unittest.TestCase):
         install_environment = fake.calls[3][1]["env"]
         self.assertEqual(install_environment["PIP_CONFIG_FILE"], "/dev/null")
         self.assertEqual(install_environment["PYTHONNOUSERSITE"], "1")
+
+    def test_builder_pip_commands_ignore_python_import_overrides(self):
+        fake = FakeRun()
+        poisoned_environment = {
+            "PATH": "/usr/bin",
+            "PYTHONHOME": "/unreviewed/home",
+            "PYTHONPATH": "/unreviewed/modules",
+            "PYTHONUSERBASE": "/unreviewed/user-base",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            self.build(folder, fake, process_environment=poisoned_environment)
+
+        version_command, version_kwargs = fake.calls[0]
+        install_command, install_kwargs = fake.calls[3]
+        self.assertEqual(version_command[:4], ["/fixed/python3.14", "-I", "-m", "pip"])
+        self.assertEqual(install_command[:4], ["/fixed/python3.14", "-I", "-m", "pip"])
+        for kwargs in (version_kwargs, install_kwargs):
+            self.assertEqual(kwargs["env"]["PYTHONNOUSERSITE"], "1")
+            self.assertNotIn("PYTHONHOME", kwargs["env"])
+            self.assertNotIn("PYTHONPATH", kwargs["env"])
+            self.assertNotIn("PYTHONUSERBASE", kwargs["env"])
 
     def test_rejects_target_mismatch_before_commands_or_destination_creation(self):
         fake = FakeRun()
