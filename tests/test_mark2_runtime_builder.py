@@ -102,7 +102,10 @@ class RuntimeBuilderTests(unittest.TestCase):
 
         commands = [call[0] for call in fake.calls]
         self.assertEqual(commands[0], ["/fixed/python3.14", "-I", "-m", "pip", "--version"])
-        self.assertEqual(commands[1][1:5], ["-m", "venv", "--without-pip", commands[1][4]])
+        self.assertEqual(
+            commands[1],
+            ["/fixed/python3.14", "-I", "-m", "venv", "--without-pip", commands[1][5]],
+        )
         self.assertEqual(commands[2][1:3], ["-I", "-c"])
         install = commands[3]
         self.assertEqual(install[:7], ["/fixed/python3.14", "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--python"])
@@ -119,7 +122,7 @@ class RuntimeBuilderTests(unittest.TestCase):
         self.assertEqual(install_environment["PIP_CONFIG_FILE"], "/dev/null")
         self.assertEqual(install_environment["PYTHONNOUSERSITE"], "1")
 
-    def test_builder_pip_commands_ignore_python_import_overrides(self):
+    def test_builder_python_commands_ignore_python_import_overrides(self):
         fake = FakeRun()
         poisoned_environment = {
             "PATH": "/usr/bin",
@@ -131,10 +134,12 @@ class RuntimeBuilderTests(unittest.TestCase):
             self.build(folder, fake, process_environment=poisoned_environment)
 
         version_command, version_kwargs = fake.calls[0]
+        venv_command, venv_kwargs = fake.calls[1]
         install_command, install_kwargs = fake.calls[3]
         self.assertEqual(version_command[:4], ["/fixed/python3.14", "-I", "-m", "pip"])
+        self.assertEqual(venv_command[:4], ["/fixed/python3.14", "-I", "-m", "venv"])
         self.assertEqual(install_command[:4], ["/fixed/python3.14", "-I", "-m", "pip"])
-        for kwargs in (version_kwargs, install_kwargs):
+        for kwargs in (version_kwargs, venv_kwargs, install_kwargs):
             self.assertEqual(kwargs["env"]["PYTHONNOUSERSITE"], "1")
             self.assertNotIn("PYTHONHOME", kwargs["env"])
             self.assertNotIn("PYTHONPATH", kwargs["env"])

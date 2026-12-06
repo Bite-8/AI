@@ -298,7 +298,7 @@ def build_runtime(
     try:
         _run_checked(
             run,
-            [runtime_identity.executable, "-m", "venv", "--without-pip", str(staging)],
+            [runtime_identity.executable, "-I", "-m", "venv", "--without-pip", str(staging)],
             environment=environment,
         )
         interpreter = staging / "bin" / "python"
