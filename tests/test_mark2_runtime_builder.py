@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -108,7 +109,11 @@ class RuntimeBuilderTests(unittest.TestCase):
         )
         self.assertEqual(commands[2][1:3], ["-I", "-c"])
         install = commands[3]
-        self.assertEqual(install[:7], ["/fixed/python3.14", "-I", "-m", "pip", "--isolated", "--disable-pip-version-check", "--python"])
+        self.assertEqual(
+            install[:6],
+            ["/fixed/python3.14", "-I", "-m", "pip", "--disable-pip-version-check", "--python"],
+        )
+        self.assertNotIn("--isolated", install)
         for required in (
             "--no-input",
             "--require-hashes",
@@ -144,6 +149,32 @@ class RuntimeBuilderTests(unittest.TestCase):
             self.assertNotIn("PYTHONHOME", kwargs["env"])
             self.assertNotIn("PYTHONPATH", kwargs["env"])
             self.assertNotIn("PYTHONUSERBASE", kwargs["env"])
+
+    def test_pip_commands_disable_all_inherited_configuration_sources(self):
+        fake = FakeRun()
+        poisoned_environment = {
+            "PATH": "/usr/bin",
+            "PIP_CONFIG_FILE": "/unreviewed/pip.conf",
+            "PIP_INDEX_URL": "https://unreviewed.example/simple",
+            "PIP_EXTRA_INDEX_URL": "https://credential@unreviewed.example/simple",
+            "PIP_FIND_LINKS": "/unreviewed/wheels",
+            "PIP_CERT": "/unreviewed/client.pem",
+            "PIP_TRUSTED_HOST": "unreviewed.example",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            self.build(folder, fake, process_environment=poisoned_environment)
+
+        version_command, version_kwargs = fake.calls[0]
+        install_command, install_kwargs = fake.calls[3]
+        self.assertNotIn("--isolated", version_command)
+        self.assertNotIn("--isolated", install_command)
+        for kwargs in (version_kwargs, install_kwargs):
+            pip_environment = {
+                name: value
+                for name, value in kwargs["env"].items()
+                if name.startswith("PIP_")
+            }
+            self.assertEqual(pip_environment, {"PIP_CONFIG_FILE": os.devnull})
 
     def test_rejects_target_mismatch_before_commands_or_destination_creation(self):
         fake = FakeRun()
