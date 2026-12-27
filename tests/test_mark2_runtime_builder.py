@@ -1,8 +1,11 @@
 import json
+import hashlib
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
+import zipfile
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -34,10 +37,8 @@ class FakeRun:
     def __call__(self, args, **kwargs):
         args = list(args)
         self.calls.append((args, kwargs))
-        if args[-2:] == ["pip", "--version"]:
-            return subprocess.CompletedProcess(
-                args, 0, f"pip {self.pip_version} from /builder/pip (python 3.14)\n", ""
-            )
+        if args[-1] == "verify":
+            return subprocess.CompletedProcess(args, 0, json.dumps({"version": self.pip_version, "sha256": args[-3]}), "")
         if "venv" in args:
             staging = Path(args[-1])
             (staging / "bin").mkdir(parents=True)
@@ -78,8 +79,17 @@ def fixed_identity():
 class RuntimeBuilderTests(unittest.TestCase):
     def build(self, root, fake, **kwargs):
         process_environment = kwargs.pop("process_environment", {"PATH": "/usr/bin"})
+        lock = json.loads(runtime_builder.DEFAULT_BUILD_TOOL_LOCK.read_text())
+        lock["sha256"] = hashlib.sha256(b"test wheel").hexdigest()
+        lock_path = Path(root).parent / (Path(root).name + "-tool-lock.json")
+        lock_path.write_text(json.dumps(lock))
+        self.addCleanup(lock_path.unlink, missing_ok=True)
+        def download(_lock, path):
+            path.write_bytes(b"test wheel")
         return runtime_builder.build_runtime(
             Path(root) / "runtime",
+            build_tool_lock_path=lock_path,
+            download=download,
             identity=fixed_identity(),
             run=fake,
             process_environment=process_environment,
@@ -102,7 +112,8 @@ class RuntimeBuilderTests(unittest.TestCase):
             )
 
         commands = [call[0] for call in fake.calls]
-        self.assertEqual(commands[0], ["/fixed/python3.14", "-I", "-m", "pip", "--version"])
+        self.assertEqual(commands[0][0:5], ["/fixed/python3.14", "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
+        self.assertEqual(commands[0][-1], "verify")
         self.assertEqual(
             commands[1],
             ["/fixed/python3.14", "-I", "-m", "venv", "--without-pip", commands[1][5]],
@@ -110,8 +121,8 @@ class RuntimeBuilderTests(unittest.TestCase):
         self.assertEqual(commands[2][1:3], ["-I", "-c"])
         install = commands[3]
         self.assertEqual(
-            install[:6],
-            ["/fixed/python3.14", "-I", "-m", "pip", "--disable-pip-version-check", "--python"],
+            install[8:10],
+            ["--disable-pip-version-check", "--python"],
         )
         self.assertNotIn("--isolated", install)
         for required in (
@@ -141,9 +152,9 @@ class RuntimeBuilderTests(unittest.TestCase):
         version_command, version_kwargs = fake.calls[0]
         venv_command, venv_kwargs = fake.calls[1]
         install_command, install_kwargs = fake.calls[3]
-        self.assertEqual(version_command[:4], ["/fixed/python3.14", "-I", "-m", "pip"])
+        self.assertEqual(version_command[:5], ["/fixed/python3.14", "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
         self.assertEqual(venv_command[:4], ["/fixed/python3.14", "-I", "-m", "venv"])
-        self.assertEqual(install_command[:4], ["/fixed/python3.14", "-I", "-m", "pip"])
+        self.assertEqual(install_command[:5], ["/fixed/python3.14", "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
         for kwargs in (version_kwargs, venv_kwargs, install_kwargs):
             self.assertEqual(kwargs["env"]["PYTHONNOUSERSITE"], "1")
             self.assertNotIn("PYTHONHOME", kwargs["env"])
@@ -188,7 +199,7 @@ class RuntimeBuilderTests(unittest.TestCase):
     def test_rejects_pip_mismatch_without_creating_staging(self):
         fake = FakeRun(pip_version="25.3")
         with tempfile.TemporaryDirectory() as folder:
-            with self.assertRaisesRegex(ValueError, "pip must be 26.0"):
+            with self.assertRaisesRegex(ValueError, "verification mismatch"):
                 self.build(folder, fake)
             self.assertEqual(list(Path(folder).iterdir()), [])
         self.assertEqual(len(fake.calls), 1)
@@ -316,8 +327,64 @@ class RuntimeBuilderTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "failed to clean owned staging"):
                 self.build(folder, fake)
             entries = list(Path(folder).iterdir())
-            self.assertEqual(len(entries), 1)
-            self.assertTrue(entries[0].name.startswith(".runtime.building-"))
+            self.assertEqual(len(entries), 2)
+            self.assertTrue(any(entry.name.startswith(".runtime.building-") for entry in entries))
+            self.assertTrue(any(entry.name.startswith(".runtime.tool-") for entry in entries))
+
+
+class BuildToolTests(unittest.TestCase):
+    def test_invalid_lock_fields_and_urls_fail_before_download(self):
+        original = json.loads(runtime_builder.DEFAULT_BUILD_TOOL_LOCK.read_text())
+        for key, value in (("version", "25.0"), ("sha256", "bad"),
+                           ("url", "https://user@files.pythonhosted.org/packages/pip-26.0-py3-none-any.whl"),
+                           ("url", "http://files.pythonhosted.org/packages/pip-26.0-py3-none-any.whl")):
+            with self.subTest(key=key, value=value), tempfile.TemporaryDirectory() as folder:
+                lock = dict(original, **{key: value})
+                path = Path(folder) / "lock.json"
+                path.write_text(json.dumps(lock))
+                with self.assertRaises(ValueError):
+                    runtime_builder._read_build_tool_lock(path)
+
+    def test_redirect_rejects_unapproved_host(self):
+        redirect = runtime_builder._ApprovedRedirect()
+        import urllib.request
+        request = urllib.request.Request("https://files.pythonhosted.org/packages/a")
+        with self.assertRaises(ValueError):
+            redirect.redirect_request(request, None, 302, "redirect", {}, "https://evil.example/a")
+
+    def test_download_and_hash_failure_clean_tool_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def wrong(lock, path):
+                path.write_bytes(b"wrong")
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                runtime_builder.build_runtime(Path(folder) / "runtime", identity=fixed_identity(), run=FakeRun(), download=wrong)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+            def failed(lock, path):
+                raise OSError("download failed")
+            with self.assertRaisesRegex(OSError, "download failed"):
+                runtime_builder.build_runtime(Path(folder) / "runtime", identity=fixed_identity(), run=FakeRun(), download=failed)
+            self.assertEqual(list(Path(folder).iterdir()), [])
+
+    def test_launcher_executes_only_verified_synthetic_wheel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wheel = Path(folder) / "synthetic.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("pip/__init__.py", "__version__ = '26.0'\n")
+                archive.writestr("pip/__main__.py", "import sys; print('called:' + ','.join(sys.argv[1:]))\n")
+            digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+            base = [sys.executable, "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER, str(wheel), digest, "26.0"]
+            verified = subprocess.run(base + ["verify"], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(verified.stdout), {"version": "26.0", "sha256": digest})
+            invoked = subprocess.run(base + ["install", "--no-deps"], capture_output=True, text=True, check=True)
+            self.assertEqual(invoked.stdout.strip(), "called:install,--no-deps")
+
+    def test_launcher_refuses_hash_mismatch_without_pip_import(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wheel = Path(folder) / "fake.whl"
+            wheel.write_bytes(b"not a wheel")
+            result = subprocess.run([sys.executable, "-I", "-c", runtime_builder.PIP_LAUNCHER, str(wheel), "0" * 64, "26.0", "verify"], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("hash mismatch", result.stderr)
 
 
 if __name__ == "__main__":

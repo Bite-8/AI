@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import json
 import os
 import platform
@@ -13,6 +14,8 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import urllib.parse
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -31,9 +34,69 @@ from .environment import normalize_distribution_inventory
 
 APPROVED_PIP_VERSION = "26.0"
 APPROVED_INDEX = "https://pypi.org/simple"
-PIP_VERSION = re.compile(r"^pip ([^ ]+) from .+ \(python [^)]+\)$")
 AT_FDCWD = -100
 RENAME_NOREPLACE = 1
+
+DEFAULT_BUILD_TOOL_LOCK = Path(__file__).with_name("build-tool-lock.json")
+PIP_LAUNCHER = r"""
+import hashlib, json, runpy, sys
+wheel, digest, version = sys.argv[1:4]
+with open(wheel, "rb") as stream:
+    actual = hashlib.sha256(stream.read()).hexdigest()
+if actual != digest:
+    raise SystemExit("build tool artifact hash mismatch")
+sys.path.insert(0, wheel)
+import pip
+if pip.__version__ != version or not pip.__file__.startswith(wheel + "/"):
+    raise SystemExit("build tool identity mismatch")
+if sys.argv[4] == "verify":
+    print(json.dumps({"version": pip.__version__, "sha256": actual}))
+else:
+    sys.argv = ["pip"] + sys.argv[4:]
+    runpy.run_module("pip", run_name="__main__", alter_sys=True)
+""".strip()
+
+
+def _validate_tool_url(url: str) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme != "https" or parsed.netloc != "files.pythonhosted.org"
+            or parsed.query or parsed.fragment or not parsed.path.startswith("/packages/")):
+        raise ValueError("build tool URL must use the approved HTTPS artifact host")
+
+
+def _read_build_tool_lock(path: Path) -> tuple[dict[str, str], str]:
+    raw = path.read_bytes()
+    lock = json.loads(raw)
+    if not isinstance(lock, dict) or set(lock) != {"project", "version", "filename", "url", "sha256"}:
+        raise ValueError("invalid build tool lock schema")
+    if lock["project"] != "pip" or lock["version"] != APPROVED_PIP_VERSION or lock["filename"] != "pip-26.0-py3-none-any.whl":
+        raise ValueError("invalid build tool identity")
+    if not isinstance(lock["url"], str) or not isinstance(lock["sha256"], str):
+        raise ValueError("invalid build tool lock fields")
+    _validate_tool_url(lock["url"])
+    if not lock["url"].endswith("/" + lock["filename"]) or not re.fullmatch(r"[0-9a-f]{64}", lock["sha256"]):
+        raise ValueError("invalid build tool artifact or hash")
+    return lock, hashlib.sha256(raw).hexdigest()
+
+
+class _ApprovedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_tool_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _download_tool(lock: Mapping[str, str], path: Path) -> None:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _ApprovedRedirect())
+    with opener.open(lock["url"], timeout=60) as response, path.open("xb") as target:
+        _validate_tool_url(response.geturl())
+        shutil.copyfileobj(response, target)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != lock["sha256"]:
+        raise ValueError("build tool artifact hash mismatch")
+
+
+def _tool_command(executable: str, wheel: Path, lock: Mapping[str, str]) -> list[str]:
+    return [executable, "-I", "-S", "-c", PIP_LAUNCHER, str(wheel), lock["sha256"], lock["version"]]
+
 
 INVENTORY_PROGRAM = r"""
 import importlib.metadata
@@ -159,25 +222,6 @@ def _validate_destination(destination: Path) -> tuple[Path, str]:
     return resolved, destination.name
 
 
-def _builder_pip_version(
-    run: Run,
-    executable: str,
-    environment: Mapping[str, str],
-) -> str:
-    result = _run_checked(
-        run,
-        [executable, "-I", "-m", "pip", "--version"],
-        environment=environment,
-    )
-    match = PIP_VERSION.fullmatch(result.stdout.strip())
-    if not match:
-        raise ValueError("builder pip returned an unrecognized version response")
-    version = match.group(1)
-    if version != APPROVED_PIP_VERSION:
-        raise ValueError(f"builder pip must be {APPROVED_PIP_VERSION}, found {version}")
-    return version
-
-
 def _inventory(run: Run, interpreter: Path) -> list[dict[str, str]]:
     result = _run_checked(run, [str(interpreter), "-I", "-c", INVENTORY_PROGRAM])
     try:
@@ -269,6 +313,8 @@ def build_runtime(
     identity: RuntimeIdentity | None = None,
     run: Run = subprocess.run,
     process_environment: Mapping[str, str] | None = None,
+    build_tool_lock_path: Path = DEFAULT_BUILD_TOOL_LOCK,
+    download: Callable[[Mapping[str, str], Path], None] = _download_tool,
 ) -> dict[str, Any]:
     """Build and atomically publish one validated, seedless runtime environment."""
     validated_lock = read_dependency_lock(
@@ -282,22 +328,32 @@ def build_runtime(
     runtime_identity = identity or current_runtime_identity()
     _validate_identity(runtime_identity)
     resolved_destination, destination_name = _validate_destination(destination)
+    tool_lock, tool_lock_digest = _read_build_tool_lock(build_tool_lock_path)
     inherited_environment = process_environment if process_environment is not None else os.environ
     environment = {
-        name: value
-        for name, value in inherited_environment.items()
-        if not name.startswith("PIP_")
-        and name not in {"PYTHONHOME", "PYTHONPATH", "PYTHONUSERBASE"}
+        "PATH": inherited_environment.get("PATH", os.defpath),
+        "PIP_CONFIG_FILE": os.devnull,
+        "PYTHONNOUSERSITE": "1",
     }
-    environment.update(
-        {
-            "PIP_CONFIG_FILE": os.devnull,
-            "PYTHONNOUSERSITE": "1",
-        }
-    )
-    pip_version = _builder_pip_version(run, runtime_identity.executable, environment)
-    staging = Path(tempfile.mkdtemp(prefix=f".{destination_name}.building-", dir=resolved_destination.parent))
+    tool_dir = Path(tempfile.mkdtemp(prefix=f".{destination_name}.tool-", dir=resolved_destination.parent))
+    staging = None
+    environment["HOME"] = str(tool_dir)
+    environment["XDG_CONFIG_HOME"] = str(tool_dir)
+    environment["XDG_CACHE_HOME"] = str(tool_dir)
     try:
+        wheel = tool_dir / tool_lock["filename"]
+        download(tool_lock, wheel)
+        if hashlib.sha256(wheel.read_bytes()).hexdigest() != tool_lock["sha256"]:
+            raise ValueError("build tool artifact hash mismatch")
+        command = _tool_command(runtime_identity.executable, wheel, tool_lock)
+        verification = _run_checked(run, command + ["verify"], environment=environment)
+        try:
+            verified = json.loads(verification.stdout)
+        except json.JSONDecodeError as exc:
+            raise ValueError("invalid build tool verification response") from exc
+        if verified != {"version": tool_lock["version"], "sha256": tool_lock["sha256"]}:
+            raise ValueError("build tool verification mismatch")
+        staging = Path(tempfile.mkdtemp(prefix=f".{destination_name}.building-", dir=resolved_destination.parent))
         _run_checked(
             run,
             [runtime_identity.executable, "-I", "-m", "venv", "--without-pip", str(staging)],
@@ -312,16 +368,13 @@ def build_runtime(
             _render_validated_requirements(validated_lock), encoding="utf-8"
         )
         install_requirements.chmod(0o400)
-        install = [
-            runtime_identity.executable,
-            "-I",
-            "-m",
-            "pip",
+        install = command + [
             "--disable-pip-version-check",
             "--python",
             str(interpreter),
             "install",
             "--no-input",
+            "--no-cache-dir",
             "--require-hashes",
             "--only-binary=:all:",
             f"--index-url={APPROVED_INDEX}",
@@ -342,9 +395,14 @@ def build_runtime(
                 ),
             }
             raise ValueError("runtime distribution inventory differs from the lock: " + json.dumps(difference))
+        _remove_owned_staging(tool_dir)
         _publish_no_replace(staging, resolved_destination)
     except BaseException:
-        _remove_owned_staging(staging)
+        try:
+            _remove_owned_staging(tool_dir)
+        finally:
+            if staging is not None:
+                _remove_owned_staging(staging)
         raise
 
     return {
@@ -356,7 +414,9 @@ def build_runtime(
         },
         "builder": {
             "executable": runtime_identity.executable,
-            "pip_version": pip_version,
+            "pip_version": tool_lock["version"],
+            "artifact_sha256": tool_lock["sha256"],
+            "build_tool_lock_sha256": tool_lock_digest,
         },
         "package_count": len(expected_inventory),
         "destination": str(resolved_destination),
