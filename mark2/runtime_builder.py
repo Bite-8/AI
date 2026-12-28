@@ -368,10 +368,8 @@ def build_runtime(
             _render_validated_requirements(validated_lock), encoding="utf-8"
         )
         install_requirements.chmod(0o400)
-        install = command + [
+        install = _tool_command(str(interpreter), wheel, tool_lock) + [
             "--disable-pip-version-check",
-            "--python",
-            str(interpreter),
             "install",
             "--no-input",
             "--no-cache-dir",

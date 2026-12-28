@@ -1,11 +1,13 @@
 import json
 import hashlib
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+import urllib.request
 from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
@@ -120,10 +122,9 @@ class RuntimeBuilderTests(unittest.TestCase):
         )
         self.assertEqual(commands[2][1:3], ["-I", "-c"])
         install = commands[3]
-        self.assertEqual(
-            install[8:10],
-            ["--disable-pip-version-check", "--python"],
-        )
+        self.assertEqual(install[0], str(Path(commands[1][-1]) / "bin" / "python"))
+        self.assertEqual(install[1:5], ["-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
+        self.assertNotIn("--python", install)
         self.assertNotIn("--isolated", install)
         for required in (
             "--no-input",
@@ -154,7 +155,7 @@ class RuntimeBuilderTests(unittest.TestCase):
         install_command, install_kwargs = fake.calls[3]
         self.assertEqual(version_command[:5], ["/fixed/python3.14", "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
         self.assertEqual(venv_command[:4], ["/fixed/python3.14", "-I", "-m", "venv"])
-        self.assertEqual(install_command[:5], ["/fixed/python3.14", "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
+        self.assertEqual(install_command[1:5], ["-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
         for kwargs in (version_kwargs, venv_kwargs, install_kwargs):
             self.assertEqual(kwargs["env"]["PYTHONNOUSERSITE"], "1")
             self.assertNotIn("PYTHONHOME", kwargs["env"])
@@ -333,6 +334,66 @@ class RuntimeBuilderTests(unittest.TestCase):
 
 
 class BuildToolTests(unittest.TestCase):
+    def test_downloader_uses_no_proxy_and_checks_response_and_hash(self):
+        url = "https://files.pythonhosted.org/packages/test.whl"
+        class Response(io.BytesIO):
+            def geturl(self):
+                return url
+        class Opener:
+            def open(self, requested, timeout):
+                self.requested = (requested, timeout)
+                return Response(b"wheel")
+        opener = Opener()
+        lock = {"url": url, "sha256": hashlib.sha256(b"wheel").hexdigest()}
+        with tempfile.TemporaryDirectory() as folder, patch.object(urllib.request, "build_opener", return_value=opener) as build:
+            path = Path(folder) / "tool.whl"
+            runtime_builder._download_tool(lock, path)
+            self.assertEqual(path.read_bytes(), b"wheel")
+            self.assertEqual(opener.requested, (url, 60))
+            handlers = build.call_args.args
+            self.assertIsInstance(handlers[0], urllib.request.ProxyHandler)
+            self.assertEqual(handlers[0].proxies, {})
+            self.assertIsInstance(handlers[1], runtime_builder._ApprovedRedirect)
+            path.unlink()
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                runtime_builder._download_tool(dict(lock, sha256="0" * 64), path)
+            path.unlink()
+            with patch.object(opener, "open", side_effect=OSError("download failed")):
+                with self.assertRaisesRegex(OSError, "download failed"):
+                    runtime_builder._download_tool(lock, path)
+            self.assertFalse(path.exists())
+
+    def test_downloader_rejects_unapproved_response_url(self):
+        class Response(io.BytesIO):
+            def geturl(self):
+                return "https://evil.example/packages/test.whl"
+        with tempfile.TemporaryDirectory() as folder, patch.object(urllib.request, "build_opener") as build:
+            build.return_value.open.return_value = Response(b"wheel")
+            with self.assertRaisesRegex(ValueError, "approved HTTPS"):
+                runtime_builder._download_tool({"url": "https://files.pythonhosted.org/packages/test.whl", "sha256": "0" * 64}, Path(folder) / "tool.whl")
+
+    def test_install_command_runs_in_isolated_target_interpreter(self):
+        fake = FakeRun()
+        with tempfile.TemporaryDirectory() as folder:
+            RuntimeBuilderTests.build(self, folder, fake)
+            args = fake.calls[3][0]
+            venv = Path(folder) / "actual-venv"
+            subprocess.run([sys.executable, "-I", "-m", "venv", "--without-pip", str(venv)], check=True)
+            wheel = Path(folder) / "synthetic.whl"
+            with zipfile.ZipFile(wheel, "w") as archive:
+                archive.writestr("pip/__init__.py", "__version__ = '26.0'\n")
+                archive.writestr("pip/__main__.py", "import json, sys; print(json.dumps({'isolated': sys.flags.isolated, 'prefix': sys.prefix, 'argv': sys.argv[1:]}))\n")
+            args[0] = str(venv / "bin" / "python")
+            args[5] = str(wheel)
+            args[6] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+            result = subprocess.run(args, capture_output=True, text=True, check=True)
+            observed = json.loads(result.stdout)
+            self.assertEqual(observed["isolated"], 1)
+            self.assertEqual(observed["prefix"], str(venv))
+            self.assertEqual(observed["argv"], args[8:])
+            self.assertIn("--require-hashes", observed["argv"])
+            self.assertIn("--no-deps", observed["argv"])
+
     def test_invalid_lock_fields_and_urls_fail_before_download(self):
         original = json.loads(runtime_builder.DEFAULT_BUILD_TOOL_LOCK.read_text())
         for key, value in (("version", "25.0"), ("sha256", "bad"),
@@ -347,10 +408,11 @@ class BuildToolTests(unittest.TestCase):
 
     def test_redirect_rejects_unapproved_host(self):
         redirect = runtime_builder._ApprovedRedirect()
-        import urllib.request
         request = urllib.request.Request("https://files.pythonhosted.org/packages/a")
         with self.assertRaises(ValueError):
             redirect.redirect_request(request, None, 302, "redirect", {}, "https://evil.example/a")
+        approved = redirect.redirect_request(request, None, 302, "redirect", {}, "https://files.pythonhosted.org/packages/b")
+        self.assertEqual(approved.full_url, "https://files.pythonhosted.org/packages/b")
 
     def test_download_and_hash_failure_clean_tool_directory(self):
         with tempfile.TemporaryDirectory() as folder:
