@@ -39,7 +39,7 @@ RENAME_NOREPLACE = 1
 
 DEFAULT_BUILD_TOOL_LOCK = Path(__file__).with_name("build-tool-lock.json")
 PIP_LAUNCHER = r"""
-import hashlib, json, runpy, sys
+import hashlib, json, os, runpy, subprocess, sys
 wheel, digest, version = sys.argv[1:4]
 with open(wheel, "rb") as stream:
     actual = hashlib.sha256(stream.read()).hexdigest()
@@ -52,7 +52,20 @@ if pip.__version__ != version or not pip.__file__.startswith(wheel + "/"):
 if sys.argv[4] == "verify":
     print(json.dumps({"version": pip.__version__, "sha256": actual}))
 else:
-    sys.argv = ["pip"] + sys.argv[4:]
+    arguments = sys.argv[4:]
+    if "_PIP_RUNNING_IN_SUBPROCESS" not in os.environ:
+        if len(arguments) < 2 or arguments[0] != "--python":
+            raise SystemExit("expected explicit target interpreter")
+        target = arguments[1]
+        original_run = subprocess.run
+        def isolated_reexec(cmd, *args, **kwargs):
+            subprocess.run = original_run
+            if cmd[0] != target or cmd[2:] != arguments:
+                raise SystemExit("unexpected pip re-execution")
+            return original_run([target, "-I", "-S", "-c", LAUNCHER, wheel, digest, version] + arguments, *args, **kwargs)
+        import pip._internal.cli.main_parser
+        pip._internal.cli.main_parser.subprocess.run = isolated_reexec
+    sys.argv = ["pip"] + arguments
     runpy.run_module("pip", run_name="__main__", alter_sys=True)
 """.strip()
 
@@ -95,7 +108,7 @@ def _download_tool(lock: Mapping[str, str], path: Path) -> None:
 
 
 def _tool_command(executable: str, wheel: Path, lock: Mapping[str, str]) -> list[str]:
-    return [executable, "-I", "-S", "-c", PIP_LAUNCHER, str(wheel), lock["sha256"], lock["version"]]
+    return [executable, "-I", "-S", "-c", "LAUNCHER = " + repr(PIP_LAUNCHER) + "\n" + PIP_LAUNCHER, str(wheel), lock["sha256"], lock["version"]]
 
 
 INVENTORY_PROGRAM = r"""
@@ -368,7 +381,8 @@ def build_runtime(
             _render_validated_requirements(validated_lock), encoding="utf-8"
         )
         install_requirements.chmod(0o400)
-        install = _tool_command(str(interpreter), wheel, tool_lock) + [
+        install = _tool_command(runtime_identity.executable, wheel, tool_lock) + [
+            "--python", str(interpreter),
             "--disable-pip-version-check",
             "install",
             "--no-input",

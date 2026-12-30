@@ -114,7 +114,7 @@ class RuntimeBuilderTests(unittest.TestCase):
             )
 
         commands = [call[0] for call in fake.calls]
-        self.assertEqual(commands[0][0:5], ["/fixed/python3.14", "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
+        self.assertEqual(commands[0][0:5], ["/fixed/python3.14", "-I", "-S", "-c", "LAUNCHER = " + repr(runtime_builder.PIP_LAUNCHER) + "\n" + runtime_builder.PIP_LAUNCHER])
         self.assertEqual(commands[0][-1], "verify")
         self.assertEqual(
             commands[1],
@@ -122,9 +122,9 @@ class RuntimeBuilderTests(unittest.TestCase):
         )
         self.assertEqual(commands[2][1:3], ["-I", "-c"])
         install = commands[3]
-        self.assertEqual(install[0], str(Path(commands[1][-1]) / "bin" / "python"))
-        self.assertEqual(install[1:5], ["-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
-        self.assertNotIn("--python", install)
+        self.assertEqual(install[0], "/fixed/python3.14")
+        self.assertEqual(install[1:5], ["-I", "-S", "-c", "LAUNCHER = " + repr(runtime_builder.PIP_LAUNCHER) + "\n" + runtime_builder.PIP_LAUNCHER])
+        self.assertEqual(install[8:10], ["--python", str(Path(commands[1][-1]) / "bin" / "python")])
         self.assertNotIn("--isolated", install)
         for required in (
             "--no-input",
@@ -153,9 +153,9 @@ class RuntimeBuilderTests(unittest.TestCase):
         version_command, version_kwargs = fake.calls[0]
         venv_command, venv_kwargs = fake.calls[1]
         install_command, install_kwargs = fake.calls[3]
-        self.assertEqual(version_command[:5], ["/fixed/python3.14", "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
+        self.assertEqual(version_command[:5], ["/fixed/python3.14", "-I", "-S", "-c", "LAUNCHER = " + repr(runtime_builder.PIP_LAUNCHER) + "\n" + runtime_builder.PIP_LAUNCHER])
         self.assertEqual(venv_command[:4], ["/fixed/python3.14", "-I", "-m", "venv"])
-        self.assertEqual(install_command[1:5], ["-I", "-S", "-c", runtime_builder.PIP_LAUNCHER])
+        self.assertEqual(install_command[1:5], ["-I", "-S", "-c", "LAUNCHER = " + repr(runtime_builder.PIP_LAUNCHER) + "\n" + runtime_builder.PIP_LAUNCHER])
         for kwargs in (version_kwargs, venv_kwargs, install_kwargs):
             self.assertEqual(kwargs["env"]["PYTHONNOUSERSITE"], "1")
             self.assertNotIn("PYTHONHOME", kwargs["env"])
@@ -382,8 +382,12 @@ class BuildToolTests(unittest.TestCase):
             wheel = Path(folder) / "synthetic.whl"
             with zipfile.ZipFile(wheel, "w") as archive:
                 archive.writestr("pip/__init__.py", "__version__ = '26.0'\n")
-                archive.writestr("pip/__main__.py", "import json, sys; print(json.dumps({'isolated': sys.flags.isolated, 'prefix': sys.prefix, 'argv': sys.argv[1:]}))\n")
-            args[0] = str(venv / "bin" / "python")
+                archive.writestr("pip/_internal/__init__.py", "")
+                archive.writestr("pip/_internal/cli/__init__.py", "")
+                archive.writestr("pip/_internal/cli/main_parser.py", "import subprocess\n")
+                archive.writestr("pip/__main__.py", "import json, os, sys, subprocess\nif '_PIP_RUNNING_IN_SUBPROCESS' not in os.environ:\n os.environ['_PIP_RUNNING_IN_SUBPROCESS']='1'\n sys.exit(subprocess.run([sys.argv[2], 'runnable-pip'] + sys.argv[1:]).returncode)\nprint(json.dumps({'isolated': sys.flags.isolated, 'prefix': sys.prefix, 'argv': sys.argv[1:]}))\n")
+            args[0] = sys.executable
+            args[9] = str(venv / "bin" / "python")
             args[5] = str(wheel)
             args[6] = hashlib.sha256(wheel.read_bytes()).hexdigest()
             result = subprocess.run(args, capture_output=True, text=True, check=True)
@@ -437,7 +441,7 @@ class BuildToolTests(unittest.TestCase):
             base = [sys.executable, "-I", "-S", "-c", runtime_builder.PIP_LAUNCHER, str(wheel), digest, "26.0"]
             verified = subprocess.run(base + ["verify"], capture_output=True, text=True, check=True)
             self.assertEqual(json.loads(verified.stdout), {"version": "26.0", "sha256": digest})
-            invoked = subprocess.run(base + ["install", "--no-deps"], capture_output=True, text=True, check=True)
+            invoked = subprocess.run(base + ["install", "--no-deps"], capture_output=True, text=True, check=True, env={"_PIP_RUNNING_IN_SUBPROCESS": "1"})
             self.assertEqual(invoked.stdout.strip(), "called:install,--no-deps")
 
     def test_launcher_refuses_hash_mismatch_without_pip_import(self):
