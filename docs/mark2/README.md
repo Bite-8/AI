@@ -86,13 +86,12 @@ run manifestとpreflightは、検証した`dependency-lock.json`のcanonical JSO
 - `dependency-lock.json`と`requirements.lock`: 固定targetの隔離環境を同じtransitive closureと承認済みwheel contentから再構築し、runtime gateの期待inventoryを導出する入力
 - preflight/manifestのdistribution inventoryとlock SHA-256: 実際にrunした全distributionと、適用した承認済みlockを残す実測・identity証拠
 
-環境構築は固定target上のLinux x86_64 / CPython 3.14 interpreterから行う。そのinterpreterに外部builderとしてpip 26.0を用意するが、runtime環境自体は`venv --without-pip`で作り、pipを含むbuild toolをseedしない。構築入口はlock pair、target identity、builder pip、既存でないdestinationをnetwork accessとdestination作成より前に検証する。builder pipのversion確認、venv作成、installはいずれもinterpreterの`-I`で起動し、`PYTHONPATH`・`PYTHONHOME`・`PYTHONUSERBASE`を除去した同じ環境を使うため、current directory、user site、外部moduleはpipやvenvのmodule解決に介入できない。さらに継承した全`PIP_*`変数を除去し、`PIP_CONFIG_FILE=/dev/null`をpipに有効な形で渡すことで、system・user・siteのconfiguration fileとenvironmentから別index、find-links、proxy、credentialが混入する経路を無効化する。外部pipはshellを介さず、公開PyPI、binary-only、hash必須、dependency解決無効で、review済み82件だけを一時環境へ導入する。pipへ渡すrequirementsは検証済みlock objectからtool所有の一時pathへ生成するため、検証後にRepository側の`requirements.lock`が差し替えられてもinstall入力にはならない。一時requirementsはinstall成功後に削除し、完成runtimeへ残さない。
+環境構築は固定target上のLinux x86_64 / CPython 3.14 interpreterから行う。hostのpipは不要である。`build-tool-lock.json`にpip 26.0の公式wheel URLとSHA-256を固定し、runtime lock、target、destination、build-tool lockの検証後に限り、proxyを使わず許可HTTPS hostからtool所有の一時領域へ取得する。取得後とisolated subprocessの起動時にhashを検証し、wheelから直接読み込むpipのversionを確認する。pipをhostやruntimeへinstallせず、`--python`で`venv --without-pip`の対象interpreterを指定し、pipの再起動を検査してisolated modeでwheelのhashとidentityを再検証してからpipを読み込み、hash必須・binary-only・no-depsでreview済み82件を導入する。継承したpip、Python、proxy設定を除外し、公開PyPIのみを使用する。検証済みruntime lockから生成した一時requirementsを使い、構築中のlock差替えに依存しない。完成inventoryを検査し、build-tool一時領域を削除してからruntimeを公開する。失敗時は所有する一時領域だけを削除し、既存destinationを変更しない。cleanup不能は失敗として報告されるため、残った一時領域を確認して削除後に再実行する。成功結果には両lockとbuild-tool artifactのSHA-256、pip version、package count、destinationが含まれる。
 
 install後は一時環境のinterpreter自身が全distribution metadataを列挙し、lock由来のcanonical name / exact version inventoryと完全一致した場合だけdestinationへ公開する。追加、欠落、version差、不正metadataは失敗となる。公開はLinuxのatomic no-replace renameを使うため、構築中に別processがdestinationを作成しても置換せず失敗する。失敗時は入口が所有する同一parent内の`.NAME.building-*`だけを削除し、不完全な環境をdestinationとして残さない。cleanup自体が失敗した場合はpathを含むerrorで停止するため、手動確認なしに再実行しない。
 
 ```bash
 python3 -m mark2.run check-dependency-lock
-python3 -m pip --version  # 固定targetのbuilder pip 26.0
 python3 -m mark2.run build-runtime --destination /absolute/existing-parent/mark2-runtime
 ```
 
